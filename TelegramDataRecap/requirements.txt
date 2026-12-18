@@ -1,1 +1,7 @@
 python-telegram-bot==22.8
+boto3
+python-dotenv
+fastapi
+uvicorn[standard]
+sqlalchemy
+psycopg[binary]
