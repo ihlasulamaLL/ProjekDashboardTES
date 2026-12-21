@@ -6,8 +6,16 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telegram import Update
-from telegram.ext import Application, MessageHandler, ContextTypes, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
+from handlers.status import kirim_opsi_status, tangani_pilihan_status
 from services.cloud_storage import list_object_keys, upload_file_to_r2, test_r2_connection
 
 
@@ -360,6 +368,9 @@ def main():
         .build()
     )
 
+    app.add_handler(CommandHandler("start", kirim_opsi_status))
+    app.add_handler(CommandHandler("status", kirim_opsi_status))
+    app.add_handler(CallbackQueryHandler(tangani_pilihan_status, pattern="^status_"))
     app.add_handler(
         MessageHandler(filters.ALL, handle_message)
     )
