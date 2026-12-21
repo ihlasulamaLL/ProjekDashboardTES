@@ -1,7 +1,9 @@
 import asyncio
+import json
 import mimetypes
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -16,7 +18,20 @@ from telegram.ext import (
 )
 
 from handlers.status import kirim_opsi_status, tangani_pilihan_status
-from services.cloud_storage import list_object_keys, upload_file_to_r2, test_r2_connection
+from services.cloud_storage import (
+    get_group_prefix,
+    list_object_keys,
+    safe_folder_name,
+    test_r2_connection,
+    upload_file_to_r2,
+)
+from services.database import (
+    init_db,
+    log_sync_failure,
+    save_photo_metadata,
+    session_scope,
+    test_db_connection,
+)
 
 
 # ==========================================
@@ -24,6 +39,7 @@ from services.cloud_storage import list_object_keys, upload_file_to_r2, test_r2_
 # ==========================================
 
 PROJECT_DIR = Path(__file__).resolve().parent
+FALLBACK_SYNC_FILE = PROJECT_DIR / "sync_failures_fallback.jsonl"
 load_dotenv(PROJECT_DIR / ".env")
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
@@ -40,45 +56,14 @@ reserved_no_caption_folders = {}
 
 
 # ==========================================
-# 2. MEMBERSIHKAN NAMA FOLDER
-# ==========================================
-
-def safe_folder_name(text, fallback="tanpa_nama"):
-    text = (text or "").strip()
-    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", text)
-    text = re.sub(r"\s+", " ", text)
-    text = text.strip(" .")
-
-    if text.upper() in {
-        "CON", "PRN", "AUX", "NUL",
-        "COM1", "COM2", "COM3", "COM4",
-        "LPT1", "LPT2", "LPT3",
-    }:
-        text = "_" + text
-
-    return text[:100] or fallback
-
-
-# ==========================================
-# 3. MEMBUAT PREFIX GRUP DI R2
-# ==========================================
-
-def get_group_prefix(chat, group_name):
-    """Buat prefix R2 berdasarkan nama grup dan ID Telegram."""
-    group_slug = safe_folder_name(group_name, f"chat_{chat.id}")
-
-    return f"telegram/{group_slug} ({chat.id})"
-
-
-# ==========================================
-# 4. MEMBUAT PREFIX FOLDER DOKUMENTASI
+# 2. MEMBUAT PREFIX FOLDER DOKUMENTASI
 # ==========================================
 
 async def create_folder_prefix(caption, group_prefix):
-    # Caption yang sama akan masuk ke folder R2 yang sama.
+    """Tentukan (folder_name, r2_folder_prefix) berdasarkan caption atau tanpa caption."""
     if caption and caption.strip():
         folder_name = safe_folder_name(caption)
-        return f"{group_prefix}/{folder_name}"
+        return folder_name, f"{group_prefix}/{folder_name}"
 
     # Tanpa caption: cari nomor tertinggi yang sudah ada di R2.
     # Nama yang masih dalam proses juga dihitung agar tidak bentrok.
@@ -89,14 +74,14 @@ async def create_folder_prefix(caption, group_prefix):
         used_numbers = set()
         for key in existing_keys:
             relative = key[len(group_prefix) + 1:]
-            folder_name = relative.split("/", 1)[0]
-            match = re.fullmatch(r"tanpacaption(\d+)", folder_name)
+            existing_folder = relative.split("/", 1)[0]
+            match = re.fullmatch(r"tanpacaption(\d+)", existing_folder)
             if match:
                 used_numbers.add(int(match.group(1)))
 
         reserved = reserved_no_caption_folders.setdefault(group_prefix, set())
-        for folder_name in reserved:
-            match = re.fullmatch(r"tanpacaption(\d+)", folder_name)
+        for existing_folder in reserved:
+            match = re.fullmatch(r"tanpacaption(\d+)", existing_folder)
             if match:
                 used_numbers.add(int(match.group(1)))
 
@@ -109,11 +94,11 @@ async def create_folder_prefix(caption, group_prefix):
         folder_prefix = f"{group_prefix}/{folder_name}"
 
         print(f"[INFO] Prefix folder baru di R2: {folder_prefix}")
-        return folder_prefix
+        return folder_name, folder_prefix
 
 
 # ==========================================
-# 5. MENENTUKAN NOMOR FOTO BERIKUTNYA DI R2
+# 3. MENENTUKAN NOMOR FOTO BERIKUTNYA DI R2
 # ==========================================
 
 async def get_next_photo_number(folder_prefix):
@@ -133,18 +118,41 @@ async def get_next_photo_number(folder_prefix):
 
 
 # ==========================================
-# 6. MENGUNDUH DARI TELEGRAM DAN UPLOAD KE R2
+# 4. MENGUNDUH, UPLOAD KE R2, DAN SIMPAN KE DB
 # ==========================================
+
+def _write_fallback_sync_log(payload: dict, error_message: str) -> None:
+    """Fallback terakhir jika DB tidak bisa diakses saat mencatat sync failure."""
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "error": error_message,
+        "payload": payload,
+    }
+    with FALLBACK_SYNC_FILE.open("a", encoding="utf-8") as fp:
+        fp.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+
 
 async def save_photo(
     photo,
-    folder_prefix,
-    content_type="image/jpeg",
+    chat_id: int,
+    group_name: str,
+    group_prefix: str,
+    folder_name: str,
+    folder_prefix: str,
+    content_type: str = "image/jpeg",
     original_file_name=None,
+    telegram_message_id=None,
+    media_group_id=None,
+    uploaded_by_telegram_id=None,
+    uploaded_by_name=None,
 ):
+    filename = None
+    object_key = None
+    telegram_file_id = getattr(photo, "file_id", None)
+
     try:
-        # Satu lock untuk proses penomoran + upload agar foto yang masuk
-        # bersamaan ke folder caption yang sama tidak memakai nomor sama.
+        # Satu lock untuk penomoran + upload agar foto yang masuk bersamaan
+        # ke folder yang sama tidak memakai nomor urut yang sama.
         async with save_lock:
             telegram_file = await photo.get_file()
 
@@ -157,28 +165,69 @@ async def save_photo(
             filename = f"foto_{number:03d}{extension}"
             object_key = f"{folder_prefix}/{filename}"
 
-            # Download langsung ke memori; tidak membuat file foto di komputer.
             file_bytes = await telegram_file.download_as_bytearray()
 
-            # boto3 bersifat synchronous, sehingga upload dijalankan di thread
-            # terpisah agar event loop bot Telegram tidak tertahan.
             await asyncio.to_thread(
                 upload_file_to_r2,
                 bytes(file_bytes),
                 object_key,
                 content_type or "application/octet-stream",
             )
-
-            print(f"[BERHASIL] Foto tersimpan di R2: {object_key}")
-            return object_key
+            print(f"[BERHASIL][R2] Foto tersimpan di R2: {object_key}")
 
     except Exception as error:
-        print(f"[GAGAL] Mengunduh/mengunggah foto ke R2: {error}")
+        print(f"[GAGAL][R2] Mengunduh/mengunggah foto ke R2: {error}")
         return None
+
+    # Simpan metadata ke Supabase setelah upload R2 berhasil.
+    metadata_payload = {
+        "telegram_chat_id": chat_id,
+        "group_name": group_name,
+        "r2_prefix": group_prefix,
+        "folder_name": folder_name,
+        "r2_folder_prefix": folder_prefix,
+        "file_name": filename,
+        "object_key": object_key,
+        "content_type": content_type or "image/jpeg",
+        "telegram_message_id": telegram_message_id,
+        "telegram_file_id": telegram_file_id,
+        "media_group_id": media_group_id,
+        "uploaded_by_telegram_id": uploaded_by_telegram_id,
+        "uploaded_by_name": uploaded_by_name,
+    }
+
+    def _simpan_metadata_db():
+        with session_scope() as db:
+            save_photo_metadata(db=db, **metadata_payload)
+
+    try:
+        await asyncio.to_thread(_simpan_metadata_db)
+        print(f"[BERHASIL][DB] Metadata foto tersimpan: {object_key}")
+    except Exception as db_error:
+        error_msg = str(db_error)
+        print(f"[PERINGATAN][DB] Upload R2 berhasil, tetapi simpan metadata gagal: {error_msg}")
+
+        def _catat_kegagalan():
+            with session_scope() as db:
+                log_sync_failure(
+                    db=db,
+                    telegram_chat_id=chat_id,
+                    object_key=object_key,
+                    payload=metadata_payload,
+                    error_message=error_msg,
+                )
+
+        try:
+            await asyncio.to_thread(_catat_kegagalan)
+        except Exception as log_error:
+            print(f"[PERINGATAN][FALLBACK] Gagal mencatat sync_failure ke DB: {log_error}")
+            await asyncio.to_thread(_write_fallback_sync_log, metadata_payload, error_msg)
+
+    return object_key
 
 
 # ==========================================
-# 7. MEMPROSES ALBUM FOTO
+# 5. MEMPROSES ALBUM FOTO
 # ==========================================
 
 async def finish_album_later(album_key, version):
@@ -191,7 +240,7 @@ async def finish_album_later(album_key, version):
 
     pending_albums.pop(album_key, None)
 
-    folder_prefix = await create_folder_prefix(
+    folder_name, folder_prefix = await create_folder_prefix(
         album["caption"],
         album["group_prefix"],
     )
@@ -206,15 +255,23 @@ async def finish_album_later(album_key, version):
 
     for item in album["photos"]:
         await save_photo(
-            item["file"],
-            folder_prefix,
-            item["content_type"],
-            item["original_file_name"],
+            photo=item["file"],
+            chat_id=album["chat_id"],
+            group_name=album["group_name"],
+            group_prefix=album["group_prefix"],
+            folder_name=folder_name,
+            folder_prefix=folder_prefix,
+            content_type=item["content_type"],
+            original_file_name=item["original_file_name"],
+            telegram_message_id=item["message_id"],
+            media_group_id=album["media_group_id"],
+            uploaded_by_telegram_id=item["sender_id"],
+            uploaded_by_name=item["sender_name"],
         )
 
 
 # ==========================================
-# 8. MEMBACA PESAN TELEGRAM
+# 6. MEMBACA PESAN TELEGRAM
 # ==========================================
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -229,14 +286,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         or chat.username
         or f"chat_{chat.id}"
     )
-    group_prefix = get_group_prefix(chat, group_name)
+    group_prefix = get_group_prefix(chat.id, group_name)
 
-    # Informasi pengirim.
     if message.from_user:
+        sender_id = message.from_user.id
         sender = message.from_user.full_name
     elif message.sender_chat:
+        sender_id = message.sender_chat.id
         sender = message.sender_chat.title or "Chat"
     else:
+        sender_id = None
         sender = "Tidak diketahui"
 
     print("\n" + "=" * 55)
@@ -253,10 +312,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print(f"TEKS       : {message.text}")
     if message.caption:
         print(f"CAPTION    : {message.caption}")
-
-    # ======================================
-    # 9. MENGIDENTIFIKASI FOTO
-    # ======================================
 
     photo_file = None
     content_type = "image/jpeg"
@@ -277,10 +332,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print("JENIS      : DOKUMEN GAMBAR")
         print(f"NAMA FILE  : {original_file_name or 'Tidak tersedia'}")
 
-    # ======================================
-    # 10. MEMPROSES FOTO
-    # ======================================
-
     if photo_file is None:
         return
 
@@ -291,6 +342,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "file": photo_file,
         "content_type": content_type,
         "original_file_name": original_file_name,
+        "message_id": message.message_id,
+        "sender_id": sender_id,
+        "sender_name": sender,
     }
 
     if media_group_id:
@@ -302,8 +356,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "photos": [],
                 "caption": "",
                 "version": 0,
+                "chat_id": chat.id,
                 "group_prefix": group_prefix,
                 "group_name": group_name,
+                "media_group_id": str(media_group_id),
             },
         )
 
@@ -319,7 +375,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     else:
-        folder_prefix = await create_folder_prefix(
+        folder_name, folder_prefix = await create_folder_prefix(
             message.caption or "",
             group_prefix,
         )
@@ -327,32 +383,48 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print(f"[INFO] Prefix folder tujuan: {folder_prefix}")
 
         await save_photo(
-            photo_file,
-            folder_prefix,
-            content_type,
-            original_file_name,
+            photo=photo_file,
+            chat_id=chat.id,
+            group_name=group_name,
+            group_prefix=group_prefix,
+            folder_name=folder_name,
+            folder_prefix=folder_prefix,
+            content_type=content_type,
+            original_file_name=original_file_name,
+            telegram_message_id=message.message_id,
+            media_group_id=None,
+            uploaded_by_telegram_id=sender_id,
+            uploaded_by_name=sender,
         )
 
 
 # ==========================================
-# 11. PENGATURAN BOT
+# 7. PENGATURAN BOT
 # ==========================================
 
 async def setup_bot(application):
     await application.bot.delete_webhook(drop_pending_updates=False)
     print("[INFO] Konfigurasi bot selesai.")
 
-    # Pastikan bucket dapat diakses dan izin list object tersedia.
-    is_ready = await asyncio.to_thread(test_r2_connection)
-    if not is_ready:
+    is_r2_ready = await asyncio.to_thread(test_r2_connection)
+    if not is_r2_ready:
         raise RuntimeError(
             "Bot dihentikan karena pemeriksaan Cloudflare R2 gagal. "
             "Periksa kredensial dan izin bucket R2."
         )
 
+    is_db_ready = await asyncio.to_thread(test_db_connection)
+    if not is_db_ready:
+        raise RuntimeError(
+            "Bot dihentikan karena koneksi Supabase PostgreSQL gagal. "
+            "Periksa DATABASE_URL di file .env."
+        )
+
+    await asyncio.to_thread(init_db)
+
 
 # ==========================================
-# 12. MENJALANKAN BOT
+# 8. MENJALANKAN BOT
 # ==========================================
 
 def main():
@@ -378,6 +450,7 @@ def main():
     print("\n========================================")
     print("BOT TELEGRAM BERHASIL DIJALANKAN")
     print("Penyimpanan foto: Cloudflare R2")
+    print("Database metadata: Supabase PostgreSQL")
     print("Menunggu pesan dari grup Telegram...")
     print("========================================\n")
 
