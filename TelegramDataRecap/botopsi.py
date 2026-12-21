@@ -7,8 +7,8 @@ TOKEN = "YOUR_TELEGRAM_BOT_TOKEN_HERE"
 # 1. Fungsi menampilkan tombol opsi status untuk petugas
 async def kirim_opsi_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [
-        [InlineKeyboardButton("🔴 Belum Proses", callback_data="status_belum")],
-        [InlineKeyboardButton("🟡 Sedang Proses", callback_data="status_proses")],
+        [InlineKeyboardButton("🔴 Belum di Proses", callback_data="status_belum")],
+        [InlineKeyboardButton("🟡 Sedang di Proses", callback_data="status_proses")],
         [InlineKeyboardButton("🟢 Selesai", callback_data="status_selesai")],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
