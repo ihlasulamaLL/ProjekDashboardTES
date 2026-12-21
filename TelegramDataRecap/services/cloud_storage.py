@@ -1,6 +1,7 @@
 """Helper untuk mengakses Cloudflare R2 menggunakan API kompatibel S3."""
 
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -75,6 +76,29 @@ s3 = boto3.client(
         s3={"addressing_style": "path"},
     ),
 )
+
+
+def safe_folder_name(text: str, fallback: str = "tanpa_nama") -> str:
+    """Bersihkan nama grup/caption agar aman dijadikan nama folder R2."""
+    text = (text or "").strip()
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", text)
+    text = re.sub(r"\s+", " ", text)
+    text = text.strip(" .")
+
+    if text.upper() in {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4",
+        "LPT1", "LPT2", "LPT3",
+    }:
+        text = "_" + text
+
+    return text[:100] or fallback
+
+
+def get_group_prefix(chat_id: int, group_name: str) -> str:
+    """Buat prefix R2 berdasarkan nama grup dan ID Telegram."""
+    group_slug = safe_folder_name(group_name, f"chat_{chat_id}")
+    return f"telegram/{group_slug} ({chat_id})"
 
 
 def upload_file_to_r2(file_bytes, object_key: str, content_type="application/octet-stream"):
